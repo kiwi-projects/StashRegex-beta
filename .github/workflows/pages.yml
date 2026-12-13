@@ -1,0 +1,89 @@
+name: Publish StashRegex beta
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+  push:
+    branches: [main]
+    paths: [index.html]
+
+permissions: {}
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Refresh the current league from poe.ninja
+        shell: node {0}
+        run: |
+          const fs = require('node:fs');
+          const html = fs.readFileSync('index.html', 'utf8');
+          const marker = '<script type="application/json" id="market-data">';
+          const start = html.indexOf(marker) + marker.length;
+          const end = html.indexOf('</script>', start);
+          if (start < marker.length || end < start) throw Error('Missing market data');
+          const tabs = Object.keys(JSON.parse(html.slice(start, end)).prices);
+          const api = 'https://poe.ninja/poe2/api/economy/';
+          const cdn = 'https://assets.poe.ninja/poe2/items/';
+          async function get(path) {
+            const r = await fetch(api + path, {
+              headers: { 'User-Agent': 'StashRegex beta (https://github.com/kiwi-projects/StashRegex-beta)' },
+              redirect: 'error', signal: AbortSignal.timeout(20000)
+            });
+            if (!r.ok) throw Error('Market HTTP ' + r.status);
+            return r.json();
+          }
+          async function build() {
+            const [{id, name}] = await get('leagues');
+            const prices = {};
+            for (const type of tabs) {
+              const query = new URLSearchParams({ league: id, type });
+              const data = await get('exchange/current/overview?' + query);
+              const values = new Map(data.lines.map(x => [x.id, x.primaryValue]));
+              const multipliers = {};
+              for (const unit of ['exalted', 'divine', 'chaos']) {
+                const rate = data.core.primary === unit ? 1 : data.core.rates?.[unit] || 1 / values.get(unit);
+                if (Number.isFinite(rate) && rate > 0) multipliers[unit] = rate;
+              }
+              const items = data.items.map(({ id, name, image }) => {
+                const icon = image?.startsWith(cdn) ? image.slice(cdn.length) : null;
+                const price = values.get(id);
+                const value = Number.isFinite(price) && price > 0 && !/ \(Level \d+\)$/i.test(name) ? price : null;
+                return {id, name, icon, value};
+              }).filter(x => typeof x.name === 'string' && x.name.trim() && x.name.length <= 100 && !/["\r\n]/.test(x.name));
+              if (!items.some(x => x.value) || !Object.keys(multipliers).length) throw Error('Empty market ' + type);
+              prices[type] = { league: id, type, at: Date.now(), items, multipliers, skipped: data.items.length - items.length };
+              console.log(type, items.length);
+            }
+            const snapshot = JSON.stringify({ list: [{id, name}], prices }).replaceAll('<', '\\u003c');
+            fs.mkdirSync('site');
+            fs.writeFileSync('site/index.html', html.slice(0, start) + snapshot + html.slice(end));
+          }
+          build().catch(error => { console.error(error.message); process.exitCode = 1; });
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
